@@ -29,7 +29,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing, get_tpu_version, next_power_of_2)
+    align_to,
+    cdiv,
+    get_dtype_packing,
+    get_tpu_version,
+    next_power_of_2,
+    write_new_kv_to_cache,
+)
 
 
 class RpaCase(Enum):
@@ -132,8 +138,28 @@ def ref_ragged_paged_attention(
     num_page_indices = page_indices.shape[0]
     assert num_page_indices % max_num_seqs == 0
     pages_per_seq = num_page_indices // max_num_seqs
-    outputs = []
+    for i in range(distribution[-1]):
+        q_start = cu_q_lens[i]
+        q_end = cu_q_lens[i + 1]
+        q_len = q_end - q_start
 
+        kv_len = kv_lens[i]
+        indices_start = i * pages_per_seq
+        indices_end = indices_start + cdiv(kv_len, page_size)
+        indices = page_indices[indices_start:indices_end]
+
+        # Pre-write new KV before attention so same-step prefix hits read
+        # updated pages regardless of sequence order.
+        assert kv_len - q_len >= 0
+        gathered_kv = kv_cache[indices]
+        gathered_shape = gathered_kv.shape
+        gathered_kv = gathered_kv.reshape(-1, *gathered_shape[-3:])
+        gathered_kv = gathered_kv.at[kv_len - q_len:kv_len].set(
+            merged_kv[q_start:q_end])
+        kv_cache = kv_cache.at[indices].set(
+            gathered_kv.reshape(gathered_shape))
+
+    outputs = []
     for i in range(distribution[-1]):
         q_start = cu_q_lens[i]
         q_end = cu_q_lens[i + 1]
@@ -145,15 +171,7 @@ def ref_ragged_paged_attention(
         indices = page_indices[indices_start:indices_end]
         q = queries[q_start:q_end, :, :actual_head_dim]
 
-        # Update the kv cache.
-        assert kv_len - q_len >= 0
-        gathered_kv = kv_cache[indices]
-        gathered_shape = gathered_kv.shape
-        gathered_kv = gathered_kv.reshape(-1, *gathered_shape[-3:])
-        gathered_kv = gathered_kv.at[kv_len - q_len:kv_len].set(
-            merged_kv[q_start:q_end])
-        kv_cache = kv_cache.at[indices].set(
-            gathered_kv.reshape(gathered_shape))
+        gathered_kv = kv_cache[indices].reshape(-1, *kv_cache.shape[-3:])
 
         kv = gathered_kv.reshape(
             -1, num_kv_heads_x2,
@@ -201,6 +219,9 @@ def ref_ragged_paged_attention(
 
         outputs.append(out)
 
+    if not outputs:
+        return jnp.zeros((0, actual_num_q_heads, actual_head_dim),
+                         dtype=out_dtype), kv_cache
     result = jnp.concatenate(outputs, axis=0)
     return result, kv_cache
 
@@ -596,7 +617,8 @@ def _ragged_paged_attention_kernel_loop(
 
         if not wait:
             # Make sure the current bkv buffer is safe to overwrite.
-            wait_update_kv_cache(bkv_sem_idx)
+            if update_kv_cache:
+                wait_update_kv_cache(bkv_sem_idx)
 
             # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
             # utilize static for loop instead of dynamic for loop.
@@ -1108,7 +1130,8 @@ def _ragged_paged_attention_kernel_loop(
     def epilogue():
         for i in range(2):
             wait_send_bo(bo_sem_idx=i)
-            wait_update_kv_cache(bkv_sem_idx=i)
+            if update_kv_cache:
+                wait_update_kv_cache(bkv_sem_idx=i)
 
     ### ------- Kernel end ------- ###
 
@@ -1712,6 +1735,19 @@ def ragged_paged_attention(
 
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
     q, kv = prepare_inputs(q, k, v)
+    if update_kv_cache:
+        kv_cache = write_new_kv_to_cache(
+            kv,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            disable_bounds_checks=disable_bounds_checks,
+            disable_semaphore_checks=disable_semaphore_checks,
+            debug_mode=debug_mode,
+        )
+        update_kv_cache = False
     (
         _,
         max_num_tokens,

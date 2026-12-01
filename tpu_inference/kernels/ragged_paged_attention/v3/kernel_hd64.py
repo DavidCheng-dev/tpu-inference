@@ -27,7 +27,11 @@ from jax.experimental.pallas import tpu as pltpu
 from tpu_inference.kernels.ragged_paged_attention.v3.tuned_block_sizes_hd64 import \
     get_tuned_block_sizes
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing)
+    align_to,
+    cdiv,
+    get_dtype_packing,
+    write_new_kv_to_cache,
+)
 
 DEFAULT_MASK_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
 
@@ -103,8 +107,28 @@ def ref_ragged_paged_attention_hd64(
     # prepare kv and queries
     merged_kv = merge_kv(keys, values)
     queries = jnp.pad(queries, ((0, 0), (0, 0), (0, 64)), constant_values=0.0)
-    outputs = []
+    for i in range(distribution[-1]):
+        q_start = cu_q_lens[i]
+        q_end = cu_q_lens[i + 1]
+        q_len = q_end - q_start
 
+        kv_len = kv_lens[i]
+        indices_start = i * pages_per_seq
+        indices_end = indices_start + cdiv(kv_len, page_size)
+        indices = page_indices[indices_start:indices_end]
+
+        # Pre-write new KV before attention so same-step prefix hits read
+        # updated pages regardless of sequence order.
+        assert kv_len - q_len >= 0
+        gathered_kv = kv_cache[indices]
+        gathered_shape = gathered_kv.shape
+        gathered_kv = gathered_kv.reshape(-1, *gathered_shape[-3:])
+        gathered_kv = gathered_kv.at[kv_len - q_len:kv_len].set(
+            merged_kv[q_start:q_end])
+        kv_cache = kv_cache.at[indices].set(
+            gathered_kv.reshape(gathered_shape))
+
+    outputs = []
     for i in range(distribution[-1]):
         q_start = cu_q_lens[i]
         q_end = cu_q_lens[i + 1]
@@ -116,15 +140,7 @@ def ref_ragged_paged_attention_hd64(
         indices = page_indices[indices_start:indices_end]
         q = queries[q_start:q_end, :, :]
 
-        # Update the kv cache.
-        assert kv_len - q_len >= 0
-        gathered_kv = kv_cache[indices]
-        gathered_shape = gathered_kv.shape
-        gathered_kv = gathered_kv.reshape(-1, *gathered_shape[-3:])
-        gathered_kv = gathered_kv.at[kv_len - q_len:kv_len].set(
-            merged_kv[q_start:q_end])
-        kv_cache = kv_cache.at[indices].set(
-            gathered_kv.reshape(gathered_shape))
+        gathered_kv = kv_cache[indices].reshape(-1, *kv_cache.shape[-3:])
 
         kv = gathered_kv.reshape(
             -1, padded_actual_num_kv_heads,
@@ -177,6 +193,9 @@ def ref_ragged_paged_attention_hd64(
 
         outputs.append(out)
 
+    if not outputs:
+        return jnp.zeros((0, actual_num_q_heads, actual_head_dim),
+                         dtype=queries.dtype), kv_cache
     result = jnp.concatenate(outputs, axis=0)
     result = result[:, :, actual_head_dim:]
     return result, kv_cache
@@ -278,6 +297,7 @@ def _ragged_paged_attention_kernel(
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, actual_head_dim_x2],
     *,
+    update_kv_cache: bool = True,
     sm_scale: float,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
@@ -488,7 +508,10 @@ def _ragged_paged_attention_kernel(
         q_len = q_end - q_start
 
         kv_left = kv_len - kv_len_start
-        kv_left_frm_cache = jnp.maximum(kv_left - q_len, 0)
+        if update_kv_cache:
+            kv_left_frm_cache = jnp.maximum(kv_left - q_len, 0)
+        else:
+            kv_left_frm_cache = kv_left
         kv_left_frm_new = kv_left - kv_left_frm_cache
 
         bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, bkv_sz)
@@ -513,7 +536,8 @@ def _ragged_paged_attention_kernel(
 
         if not wait:
             # Make sure the current bkv buffer is safe to overwrite.
-            wait_update_kv_cache(bkv_sem_idx)
+            if update_kv_cache:
+                wait_update_kv_cache(bkv_sem_idx)
 
             # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
             # utilize static for loop instead of dynamic for loop.
@@ -841,10 +865,12 @@ def _ragged_paged_attention_kernel(
 
                 # Start updating bkv to kv cache if applicable.
                 # Only needed in first bq loop.
-                @pl.when(jnp.logical_and(update_sz > 0, bq_idx == 0))
-                def update_cur_bkv_to_cache():
-                    start_update_kv_cache(seq_idx, bkv_sem_idx, offset,
-                                          update_sz)
+                if update_kv_cache:
+
+                    @pl.when(jnp.logical_and(update_sz > 0, bq_idx == 0))
+                    def update_cur_bkv_to_cache():
+                        start_update_kv_cache(seq_idx, bkv_sem_idx, offset,
+                                              update_sz)
 
                 debug_print(
                     "[RPA debug] -----------flash attention-----------")
@@ -973,7 +999,8 @@ def _ragged_paged_attention_kernel(
     def epilogue():
         for i in range(2):
             wait_send_bo(i)
-            wait_update_kv_cache(i)
+            if update_kv_cache:
+                wait_update_kv_cache(i)
 
     ### ------- Kernel end ------- ###
 
@@ -1324,6 +1351,7 @@ def get_kernel_scope_name(bq_size, bkv_p, page_size, sliding_window):
 
 @jax.jit(
     static_argnames=(
+        "update_kv_cache",
         "sm_scale",
         "sliding_window",
         "soft_cap",
@@ -1353,6 +1381,7 @@ def ragged_paged_attention_hd64(
     distribution: jax.Array,  # i32[3]
     attention_sink: jax.Array | None = None,  # f32[actual_num_q_heads]
     *,
+    update_kv_cache: bool = True,
     sm_scale: float = 1.0,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
@@ -1384,6 +1413,7 @@ def ragged_paged_attention_hd64(
       sequences[i:j] are chunked-prefill-only, and sequences[j:k] are mixed. The
       k is also the total number of sequences.
     attention_sink: optional attention sink for each q head.
+    update_kv_cache: if true, update kv_cache with keys and values.
     sm_scale: the softmax scale which will be applied to the Q@K^T.
     sliding_window: the sliding window size for the attention.
     soft_cap: the logit soft cap for the attention.
@@ -1433,6 +1463,18 @@ def ragged_paged_attention_hd64(
 
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
     q, kv, attention_sink = prepare_inputs(q, k, v, attention_sink)
+    if update_kv_cache:
+        kv_cache = write_new_kv_to_cache(
+            kv,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            disable_bounds_checks=True,
+            debug_mode=debug_mode,
+        )
+        update_kv_cache = False
     (
         _,
         max_num_tokens,
@@ -1534,6 +1576,7 @@ def ragged_paged_attention_hd64(
     kernel = pl.pallas_call(
         functools.partial(
             _ragged_paged_attention_kernel,
+            update_kv_cache=update_kv_cache,
             sm_scale=sm_scale,
             sliding_window=sliding_window,
             soft_cap=soft_cap,

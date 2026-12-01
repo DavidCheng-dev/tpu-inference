@@ -20,7 +20,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 
 from tpu_inference.kernels.ragged_paged_attention.v3.kernel_hd64 import (
-    ragged_paged_attention_hd64, ref_ragged_paged_attention_hd64)
+    merge_kv, ragged_paged_attention_hd64, ref_ragged_paged_attention_hd64)
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
     align_to, cdiv, get_dtype_packing)
 
@@ -557,6 +557,352 @@ class RaggedPagedAttentionHeadDim64KernelTest(jtu.JaxTestCase):
                 num_pages,
                 soft_cap=0.0,
             )
+
+    def _run_same_step_prefix_cache_race_case_hd64(
+        self,
+        *,
+        order: str,
+        kv_dtype,
+        b_is_decode: bool,
+        k_scale: float | None = None,
+        v_scale: float | None = None,
+    ):
+        page_size = 16
+        num_q_heads = 8
+        num_kv_heads = 2
+        head_dim = 64
+        prefix_pages = 4
+        prefix_len = prefix_pages * page_size
+        b_q_len = 1 if b_is_decode else 16
+        b_kv_len = prefix_len + b_q_len
+        a_q_len = prefix_len
+        a_kv_len = prefix_len
+
+        max_num_seqs = 8
+        pages_per_seq = 6
+        num_pages = 16
+        max_num_tokens = 256
+
+        k_poison = jnp.full((num_pages * page_size, num_kv_heads, head_dim),
+                            2.0,
+                            dtype=kv_dtype)
+        v_poison = jnp.full((num_pages * page_size, num_kv_heads, head_dim),
+                            -16.0,
+                            dtype=kv_dtype)
+        merged_poison = merge_kv(k_poison, v_poison)
+        kv_cache = merged_poison.reshape(num_pages, page_size,
+                                         *merged_poison.shape[1:])
+
+        q_dtype = jnp.bfloat16
+        q = jnp.zeros((max_num_tokens, num_q_heads, head_dim), dtype=q_dtype)
+        k = jnp.zeros((max_num_tokens, num_kv_heads, head_dim), dtype=kv_dtype)
+        v = jnp.zeros((max_num_tokens, num_kv_heads, head_dim), dtype=kv_dtype)
+
+        q_a = jnp.full((a_q_len, num_q_heads, head_dim), 1.0, dtype=q_dtype)
+        k_a = jnp.full((a_q_len, num_kv_heads, head_dim), 1.0, dtype=kv_dtype)
+        v_a = jnp.full((a_q_len, num_kv_heads, head_dim), 3.0, dtype=kv_dtype)
+
+        q_b = jnp.full((b_q_len, num_q_heads, head_dim), 0.25, dtype=q_dtype)
+        k_b = jnp.full((b_q_len, num_kv_heads, head_dim), -1.0, dtype=kv_dtype)
+        v_b = jnp.full((b_q_len, num_kv_heads, head_dim), -1.0, dtype=kv_dtype)
+
+        page_table = np.full((max_num_seqs, pages_per_seq),
+                             -999,
+                             dtype=np.int32)
+        kv_lens_np = np.full((max_num_seqs, ), -999, dtype=np.int32)
+        cu_q_np = np.full((max_num_seqs + 1, ), -999, dtype=np.int32)
+        cu_q_np[0] = 0
+
+        a_pages = np.array([0, 1, 2, 3], dtype=np.int32)
+        b_pages = np.array([0, 1, 2, 3, 4, 5], dtype=np.int32)
+
+        if order == "b_before_a":
+            q = q.at[0:b_q_len].set(q_b).at[b_q_len:b_q_len + a_q_len].set(q_a)
+            k = k.at[0:b_q_len].set(k_b).at[b_q_len:b_q_len + a_q_len].set(k_a)
+            v = v.at[0:b_q_len].set(v_b).at[b_q_len:b_q_len + a_q_len].set(v_a)
+            kv_lens_np[0], kv_lens_np[1] = b_kv_len, a_kv_len
+            cu_q_np[1], cu_q_np[2] = b_q_len, b_q_len + a_q_len
+            page_table[0, :len(b_pages)] = b_pages
+            page_table[1, :len(a_pages)] = a_pages
+            decode_end = 1 if b_is_decode else 0
+            distribution = jnp.array([decode_end, decode_end, 2],
+                                     dtype=jnp.int32)
+        elif order == "a_before_b":
+            assert not b_is_decode
+            q = q.at[0:a_q_len].set(q_a).at[a_q_len:a_q_len + b_q_len].set(q_b)
+            k = k.at[0:a_q_len].set(k_a).at[a_q_len:a_q_len + b_q_len].set(k_b)
+            v = v.at[0:a_q_len].set(v_a).at[a_q_len:a_q_len + b_q_len].set(v_b)
+            kv_lens_np[0], kv_lens_np[1] = a_kv_len, b_kv_len
+            cu_q_np[1], cu_q_np[2] = a_q_len, a_q_len + b_q_len
+            page_table[0, :len(a_pages)] = a_pages
+            page_table[1, :len(b_pages)] = b_pages
+            distribution = jnp.array([0, 0, 2], dtype=jnp.int32)
+        else:
+            raise ValueError(order)
+
+        kv_lens = jnp.array(kv_lens_np)
+        cu_q_lens = jnp.array(cu_q_np)
+        page_indices = jnp.array(page_table.reshape(-1))
+        total_tokens = a_q_len + b_q_len
+        kwargs = {
+            "sm_scale": head_dim**-0.5,
+            "k_scale": k_scale,
+            "v_scale": v_scale,
+        }
+
+        expected, expected_kv_cache = ref_ragged_paged_attention_hd64(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            **kwargs,
+        )
+        output, updated_kv_cache = ragged_paged_attention_hd64(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            **kwargs,
+        )
+        self.assertAllClose(output[:total_tokens],
+                            expected,
+                            atol=0.2,
+                            rtol=0.2)
+        self.assertArraysEqual(updated_kv_cache, expected_kv_cache)
+
+    @parameterized.product(
+        order_and_decode=[
+            ("b_before_a", True),
+            ("b_before_a", False),
+            ("a_before_b", False),
+        ],
+        kv_cfg=[
+            (jnp.bfloat16, None, None),
+            (jnp.float8_e4m3fn, 0.5, 0.5),
+            (jnp.float8_e5m2, 0.5, 0.5),
+        ],
+    )
+    def test_same_step_prefix_cache_hit_no_race_hd64(
+        self,
+        order_and_decode,
+        kv_cfg,
+    ):
+        kv_dtype, k_scale, v_scale = kv_cfg
+        min_tpu = 5 if kv_dtype != jnp.bfloat16 else 4
+        if not jtu.is_device_tpu_at_least(version=min_tpu):
+            self.skipTest(f"Expect TPUv{min_tpu}+")
+        order, b_is_decode = order_and_decode
+        self._run_same_step_prefix_cache_race_case_hd64(
+            order=order,
+            kv_dtype=kv_dtype,
+            b_is_decode=b_is_decode,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+    def test_coalesced_kv_prewrite_page_boundaries_and_padded_seqs_hd64(self):
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        rng = np.random.default_rng(77)
+        dtype = jnp.bfloat16
+        page_size = 16
+        num_q_heads, num_kv_heads, head_dim = 8, 2, 64
+        seq_lens = [(1, 17), (1, 25), (8, 8), (25, 35), (37, 40)]
+        max_num_seqs = 8
+        pages_per_seq = 4
+        num_pages = 24
+        total_q = sum(q_len for q_len, _ in seq_lens)
+        max_num_tokens = 128
+
+        q = jnp.array(
+            rng.random((max_num_tokens, num_q_heads, head_dim),
+                       dtype=np.float32)).astype(dtype)
+        k = jnp.array(
+            rng.random((max_num_tokens, num_kv_heads, head_dim),
+                       dtype=np.float32)).astype(dtype)
+        v = jnp.array(
+            rng.random((max_num_tokens, num_kv_heads, head_dim),
+                       dtype=np.float32)).astype(dtype)
+
+        kv_packing = get_dtype_packing(dtype)
+        padded_kv_heads = align_to(num_kv_heads, kv_packing)
+        kv_cache = jnp.array(
+            rng.random((num_pages, page_size, padded_kv_heads // kv_packing,
+                        kv_packing, head_dim * 2),
+                       dtype=np.float32)).astype(dtype)
+
+        cu_q_np = np.full((max_num_seqs + 1, ), -999, dtype=np.int32)
+        cu_q_np[0] = 0
+        kv_lens_np = np.full((max_num_seqs, ), -999, dtype=np.int32)
+        page_table = np.full((max_num_seqs, pages_per_seq),
+                             -999,
+                             dtype=np.int32)
+        next_page = 0
+        for s_idx, (q_len, kv_len) in enumerate(seq_lens):
+            cu_q_np[s_idx + 1] = cu_q_np[s_idx] + q_len
+            kv_lens_np[s_idx] = kv_len
+            p_cnt = cdiv(kv_len, page_size)
+            page_table[s_idx, :p_cnt] = np.arange(next_page,
+                                                  next_page + p_cnt,
+                                                  dtype=np.int32)
+            next_page += p_cnt
+
+        kv_lens = jnp.array(kv_lens_np)
+        cu_q_lens = jnp.array(cu_q_np)
+        page_indices = jnp.array(page_table.reshape(-1))
+        distribution = jnp.array([2, 3, len(seq_lens)], dtype=jnp.int32)
+
+        expected, expected_kv_cache = ref_ragged_paged_attention_hd64(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=head_dim**-0.5,
+        )
+        output, updated_kv_cache = ragged_paged_attention_hd64(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=head_dim**-0.5,
+            chunk_prefill_size=8,
+        )
+        self.assertAllClose(output[:total_q], expected, atol=0.2, rtol=0.2)
+        self.assertArraysEqual(updated_kv_cache, expected_kv_cache)
+
+    def test_empty_batch_zero_tokens_leaves_cache_unchanged_hd64(self):
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        dtype = jnp.bfloat16
+        page_size = 16
+        num_pages = 4
+        max_num_seqs = 8
+        pages_per_seq = 2
+        num_q_heads, num_kv_heads, head_dim = 8, 2, 64
+        kv_packing = get_dtype_packing(dtype)
+        padded_kv_heads = align_to(num_kv_heads, kv_packing)
+
+        q = jnp.zeros((128, num_q_heads, head_dim), dtype=dtype)
+        k = jnp.ones((128, num_kv_heads, head_dim), dtype=dtype)
+        v = jnp.ones((128, num_kv_heads, head_dim), dtype=dtype)
+        kv_cache = jnp.full(
+            (num_pages, page_size, padded_kv_heads // kv_packing, kv_packing,
+             head_dim * 2),
+            3.5,
+            dtype=dtype,
+        )
+        cache_before = np.asarray(kv_cache).copy()
+        kv_lens = jnp.full((max_num_seqs, ), -1, dtype=jnp.int32)
+        page_indices = jnp.full((max_num_seqs * pages_per_seq, ),
+                                -1,
+                                dtype=jnp.int32)
+        cu_q_lens = jnp.zeros((max_num_seqs + 1, ), dtype=jnp.int32)
+        distribution = jnp.zeros((3, ), dtype=jnp.int32)
+
+        output, updated_kv_cache = ragged_paged_attention_hd64(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+        )
+        self.assertEqual(output.shape, q.shape)
+        np.testing.assert_array_equal(np.asarray(updated_kv_cache),
+                                      cache_before)
+
+    def test_kv_share_update_kv_cache_false_hd64(self):
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        rng_q = np.random.default_rng(123)
+        rng_cache = np.random.default_rng(42)
+        rng_k1 = np.random.default_rng(11)
+        rng_k2 = np.random.default_rng(99)
+        dtype = jnp.bfloat16
+        page_size, num_pages, max_num_seqs = 16, 4, 8
+        num_q_heads, num_kv_heads, head_dim = 8, 2, 64
+        q_len, kv_len = 8, 24
+        pages_per_seq = cdiv(kv_len, page_size)
+        kv_packing = get_dtype_packing(dtype)
+        padded_kv_heads = align_to(num_kv_heads, kv_packing)
+
+        q = jnp.array(
+            rng_q.random((128, num_q_heads, head_dim),
+                         dtype=np.float32)).astype(dtype)
+        k1 = jnp.array(
+            rng_k1.random((128, num_kv_heads, head_dim),
+                          dtype=np.float32)).astype(dtype)
+        v1 = jnp.array(
+            rng_k1.random((128, num_kv_heads, head_dim),
+                          dtype=np.float32)).astype(dtype)
+        k2 = jnp.array(
+            rng_k2.random((128, num_kv_heads, head_dim),
+                          dtype=np.float32)).astype(dtype)
+        v2 = jnp.array(
+            rng_k2.random((128, num_kv_heads, head_dim),
+                          dtype=np.float32)).astype(dtype)
+        kv_cache_np = rng_cache.random(
+            (num_pages, page_size, padded_kv_heads // kv_packing, kv_packing,
+             head_dim * 2),
+            dtype=np.float32)
+        kv_cache1 = jnp.array(kv_cache_np).astype(dtype)
+        kv_cache2 = jnp.array(kv_cache_np).astype(dtype)
+        cache_before = np.asarray(kv_cache1).copy()
+        kv_lens = jnp.zeros((max_num_seqs, ), dtype=jnp.int32).at[0].set(
+            kv_len)
+        cu_q_lens = jnp.zeros((max_num_seqs + 1, ), dtype=jnp.int32).at[1].set(
+            q_len)
+        page_indices = jnp.zeros((max_num_seqs * pages_per_seq, ),
+                                 dtype=jnp.int32)
+        page_indices = page_indices.at[:pages_per_seq].set(
+            jnp.arange(pages_per_seq, dtype=jnp.int32))
+        distribution = jnp.array([0, 1, 1], dtype=jnp.int32)
+
+        out1, cache1 = ragged_paged_attention_hd64(
+            q,
+            k1,
+            v1,
+            kv_cache1,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            update_kv_cache=False,
+            sm_scale=head_dim**-0.5,
+        )
+        out2, cache2 = ragged_paged_attention_hd64(
+            q,
+            k2,
+            v2,
+            kv_cache2,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            update_kv_cache=False,
+            sm_scale=head_dim**-0.5,
+        )
+        self.assertArraysEqual(out1[:q_len], out2[:q_len])
+        np.testing.assert_array_equal(np.asarray(cache1), cache_before)
+        np.testing.assert_array_equal(np.asarray(cache2), cache_before)
 
 
 if __name__ == "__main__":
