@@ -13,6 +13,14 @@
 # limitations under the License.
 """
 ======================================================================
+torch._opaque_base / register_opaque_type stubs for TPU
+======================================================================
+Upstream vllm.utils.torch_utils imports torch._opaque_base.OpaqueBase and
+torch._library.opaque_object.register_opaque_type at module level (PyTorch
+< 2.14 path).  TPU's PyTorch build ships neither.  Inject stubs before
+pytest collection triggers any ``from vllm import ...``.
+
+======================================================================
 Opt-out of Global JAX Compilation Cache
 ======================================================================
 By default, CI tests utilize a global GCS-backed JAX compilation cache
@@ -36,7 +44,29 @@ Example Usage:
 """
 
 import os
+import sys
+import types
 from unittest.mock import patch
+
+if "torch._opaque_base" not in sys.modules:
+    try:
+        import torch._opaque_base  # noqa: F401
+    except ModuleNotFoundError:
+        _m = types.ModuleType("torch._opaque_base")
+        _m.OpaqueBase = type("OpaqueBase", (), {})
+        sys.modules["torch._opaque_base"] = _m
+        del _m
+
+try:
+    from torch._library.opaque_object import register_opaque_type  # noqa: F401,E501
+except (ImportError, ModuleNotFoundError, AttributeError):
+    _m2 = sys.modules.get("torch._library.opaque_object")
+    if _m2 is None:
+        _m2 = types.ModuleType("torch._library.opaque_object")
+        sys.modules["torch._library.opaque_object"] = _m2
+    if not hasattr(_m2, "register_opaque_type"):
+        _m2.register_opaque_type = lambda *a, **kw: None
+    del _m2
 
 import jax
 import pytest

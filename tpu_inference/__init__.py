@@ -12,6 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# ---------------------------------------------------------------------------
+# Stub torch._opaque_base and torch._library.opaque_object.register_opaque_type
+# for the TPU PyTorch build, which ships neither.  Upstream
+# vllm.utils.torch_utils imports them at module level on PyTorch < 2.14 for
+# the LayerName opaque-type feature.  On TPU torch.compile runs in eager
+# mode, so the registration is a no-op; a plain base class is sufficient.
+# Must run before anything imports vllm.config (which transitively loads
+# torch_utils).
+# ---------------------------------------------------------------------------
+import sys as _sys
+import types as _types
+
+if "torch._opaque_base" not in _sys.modules:
+    try:
+        import torch._opaque_base  # noqa: F401
+    except ModuleNotFoundError:
+        _m = _types.ModuleType("torch._opaque_base")
+        _m.OpaqueBase = type("OpaqueBase", (), {})
+        _sys.modules["torch._opaque_base"] = _m
+        del _m
+
+try:
+    from torch._library.opaque_object import register_opaque_type  # noqa: F401
+except (ImportError, ModuleNotFoundError, AttributeError):
+    _m2 = _sys.modules.get("torch._library.opaque_object")
+    if _m2 is None:
+        _m2 = _types.ModuleType("torch._library.opaque_object")
+        _sys.modules["torch._library.opaque_object"] = _m2
+    if not hasattr(_m2, "register_opaque_type"):
+        _m2.register_opaque_type = lambda *a, **kw: None
+    del _m2
+
+del _sys, _types
+
 # Engine-first XLA load. Each Raiden module statically links its own XLA and its
 # own copy of `xla/pjrt/proto/execute_options.proto`; whichever is dlopened first
 # wins the protobuf registry and a later one aborts the process. Must precede

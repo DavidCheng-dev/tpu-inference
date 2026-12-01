@@ -12,6 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+import types
+
+if "torch._opaque_base" not in sys.modules:
+    try:
+        import torch._opaque_base  # noqa: F401
+    except ModuleNotFoundError:
+        _m = types.ModuleType("torch._opaque_base")
+        _m.OpaqueBase = type("OpaqueBase", (), {})
+        sys.modules["torch._opaque_base"] = _m
+        del _m
+
+try:
+    from torch._library.opaque_object import register_opaque_type  # noqa: F401,E501
+except (ImportError, ModuleNotFoundError, AttributeError):
+    _m2 = sys.modules.get("torch._library.opaque_object")
+    if _m2 is None:
+        _m2 = types.ModuleType("torch._library.opaque_object")
+        sys.modules["torch._library.opaque_object"] = _m2
+    if not hasattr(_m2, "register_opaque_type"):
+        _m2.register_opaque_type = lambda *a, **kw: None
+    del _m2
+
 import pytest
 
 
